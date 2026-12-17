@@ -34,6 +34,8 @@
 #include "IIRFilter.h"
 #include "MotionIndicator.h"
 #include "DopplerSensor.h"
+#include "Ultrasonic.h"
+#include "UsProcessor.h"
 
 // ---------------- Radar / DSP configuration ----------------
 
@@ -41,14 +43,20 @@
 #define RADAR_SAMPLE_RATE      2000
 #define ADC_MIDPOINT           2048.0f   // Calibrate from the actual analogue bias
 #define USE_FIR_FILTER         1        // qual alimenta a detecao: 1 = FIR, 0 = IIR
-#define RAW_CAPTURE            1        // 1 = enviar raw,fir,iir a 2000 amostras/s (sem TFT)
-#define NOTCH_HZ               0.0f     // 0 = desligado; 50.0f ou 100.0f se houver ruido da rede
+#define RAW_CAPTURE            0        // 1 = enviar raw,fir,iir a 2000 amostras/s (sem TFT)
+#define NOTCH_HZ               50.0f    // 0 = desligado; 50.0f ou 100.0f se houver ruido da rede
 #define SERIAL_DECIMATION      50       // 40 CSV rows/s
 
 // Provisional values. Calibrate using stationary and moving recordings.
-#define MOTION_THRESHOLD_ON    8.0f
-#define MOTION_THRESHOLD_OFF   4.0f
+#define MOTION_THRESHOLD_ON    100.0f   // em repouso o RMS filtrado ronda 35; em movimento ~1000
+#define MOTION_THRESHOLD_OFF   60.0f
 #define MOTION_RMS_WINDOW      100      // 50 ms at 2 kHz
+
+// ---------------- HC-SR04 ----------------
+// ECHO tem de passar por um divisor (1 kohm em serie + 2 kohm para a massa) antes do GP.
+#define US_TRIG_PIN       14        // GP14
+#define US_ECHO_PIN       15        // GP15
+#define US_TEMPERATURE_C  20.0f     // temperatura da sala (afeta a velocidade do som)
 
 // ---------------- ST7789 wiring / panel configuration ----------------
 
@@ -93,6 +101,8 @@ IIRFilter iirFilter;
 IIRBiquad notchFilter;
 MotionIndicator motionIndicator;
 DopplerSensor dopplerSensor;
+Ultrasonic usSensor;
+UsProcessor usProc;
 
 Adafruit_ST7789 tft(TFT_CS_PIN, TFT_DC_PIN, TFT_RST_PIN);
 
@@ -152,6 +162,9 @@ void displayDrawStaticLayout() {
     // Frequency and signal level labels
     tft.setCursor(10, 91);
     tft.print("DOPPLER");
+
+    tft.setCursor(10, 105);
+    tft.print("DISTANCE");
 
     tft.setCursor(10, 119);
     tft.print("SIGNAL RMS");
@@ -275,6 +288,16 @@ void displayUpdate(uint32_t nowMs) {
         tft.print("--.- Hz");
     }
 
+    tft.fillRect(66, 105, 108, 13, C_BG);
+    tft.setTextColor(C_ORANGE);
+    tft.setCursor(67, 107);
+    if (usProc.dist_valid) {
+        tft.print(usProc.dist_filt_m * 100.0f, 1);
+        tft.print(" cm");
+    } else {
+        tft.print("--.- cm");
+    }
+
     tft.fillRect(66, 119, 108, 13, C_BG);
     tft.setTextColor(C_GREEN);
     tft.setCursor(67, 121);
@@ -319,7 +342,7 @@ void setup() {
     tft.print("Starting radar...");
 
     Serial.println("# EMS HB100 + ST7789");
-    Serial.println("# CSV: time_ms,adc_raw,fir,iir,motion,rms,doppler_hz,speed_m_s");
+    Serial.println("time_ms,adc_raw,fir,iir,motion,rms,doppler_hz,radar_speed,radar_ok,us_status,us_dist_cm,us_filt_cm,us_speed,us_dist_ok,us_speed_ok");
 
     // Initialise DSP modules.
     SampleFilter_init(&firFilter);
@@ -334,6 +357,8 @@ void setup() {
     );
 
     DopplerSensor_init(&dopplerSensor);
+    Ultrasonic_init(&usSensor, US_TRIG_PIN, US_ECHO_PIN, US_TEMPERATURE_C);
+    UsProcessor_init(&usProc);
 
     // Start ADC acquisition at a fixed 2 kHz rate.
     radarADC.setBuffers(8, 128);
@@ -357,6 +382,11 @@ void setup() {
 // ---------------- Main processing loop ----------------
 
 void loop() {
+    // HC-SR04: nao bloqueante; o ISR guarda os instantes do ECHO.
+    if (Ultrasonic_poll(&usSensor)) {
+        UsProcessor_push(&usProc, usSensor.lastMeasureMs, usSensor.status == US_OK, usSensor.distanceM);
+    }
+
     // Drain every sample available from the ADC DMA buffers.
     while (radarADC.available() > 0) {
         const int adcRaw = radarADC.read();
@@ -404,21 +434,21 @@ void loop() {
         // Serial logging at 40 rows/s, not at the full 2 kHz sample rate.
         if (sampleCounter - lastSerialSample >= SERIAL_DECIMATION) {
             lastSerialSample = sampleCounter;
-            Serial.print(millis());
-            Serial.print(',');
-            Serial.print(adcRaw);
-            Serial.print(',');
-            Serial.print(yFir, 3);
-            Serial.print(',');
-            Serial.print(yIir, 3);
-            Serial.print(',');
-            Serial.print(lastMotionState ? 1 : 0);
-            Serial.print(',');
-            Serial.print(lastRMS, 3);
-            Serial.print(',');
-            Serial.print(lastDopplerHz, 2);
-            Serial.print(',');
-            Serial.println(lastSpeedMps, 3);
+            const uint32_t nowMs = millis();
+            UsProcessor_tick(&usProc, nowMs);
+            const bool radarOk = dopplerValid && lastMotionState;
+            char line[200];
+            const int n = snprintf(line, sizeof(line),
+                "%lu,%d,%.2f,%.2f,%d,%.2f,%.2f,%.3f,%d,%d,%.2f,%.2f,%.3f,%d,%d\n",
+                (unsigned long)nowMs, adcRaw, yFir, yIir, lastMotionState ? 1 : 0, lastRMS,
+                lastDopplerHz, radarOk ? lastSpeedMps : 0.0f, radarOk ? 1 : 0,
+                (int)usSensor.status,
+                usSensor.status == US_OK ? usSensor.distanceM * 100.0f : 0.0f,
+                usProc.dist_valid ? usProc.dist_filt_m * 100.0f : 0.0f,
+                usProc.speed_valid ? usProc.speed_m_s : 0.0f,
+                usProc.dist_valid ? 1 : 0, usProc.speed_valid ? 1 : 0);
+            // Nunca bloquear o ADC se o PC nao estiver a ler.
+            if (n > 0 && Serial.availableForWrite() >= n) Serial.write((const uint8_t*)line, n);
         }
     }
 
